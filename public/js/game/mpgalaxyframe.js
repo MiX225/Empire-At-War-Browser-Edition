@@ -22,6 +22,10 @@ export function startGalaxyFrame(setup) {
     frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;z-index:2147483645;background:#000';
     const url = new URL('../../play.html', import.meta.url);
     url.searchParams.set('mp-galaxy', String(gen));
+    // carry debug switches (the Lua script log) across: the frame replaces this page's URL, so a ?luadebug
+    // on the multiplayer link would otherwise be lost and the log would never turn on in the frame
+    for (const p of new URLSearchParams(location.search))
+      if (/^luadebug$/i.test(p[0])) url.searchParams.set(p[0], p[1]);
     frame.src = url.href;
     document.body.appendChild(frame);
     frame.focus();

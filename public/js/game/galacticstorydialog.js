@@ -236,8 +236,12 @@ export class GalacticStoryDialog {
     this.open = true;
     this.options = options;
     this.wasPaused = !!this.game.paused;
-    if (this.game.pauseGalactic) this.game.pauseGalactic(true);
-    else this.game.paused = true;
+    // a story dialog pauses the galaxy in single player only: in multiplayer the local pause would stall the
+    // whole lockstep for everyone, and reference windows like the government screen must not block the game
+    if (!this.game.setup?.net) {
+      if (this.game.pauseGalactic) this.game.pauseGalactic(true);
+      else this.game.paused = true;
+    }
     const generation = ++this.generation;
     this.game.keys?.clear();
     if (this.game.mouse) this.game.mouse.in = false;
@@ -326,8 +330,10 @@ export class GalacticStoryDialog {
     this.popupRequests = options?.id ? [options] : [];
     this.speechFinished = true;
     this.wasPaused = !!this.game.paused;
-    if (this.game.pauseGalactic) this.game.pauseGalactic(true);
-    else this.game.paused = true;
+    if (!this.game.setup?.net) {
+      if (this.game.pauseGalactic) this.game.pauseGalactic(true);
+      else this.game.paused = true;
+    }
     const generation = ++this.generation;
     this.game.keys?.clear();
     if (this.game.mouse) this.game.mouse.in = false;
@@ -396,11 +402,14 @@ export class GalacticStoryDialog {
     if (!preferred && selectedIndex === null && this.summarySelected !== null)
       selectedIndex = this.summaryRowsOrder.indexOf(this.summarySelected);
     const generation = ++this.refreshGeneration,
-      records = (this.game.story?.storyGoals || []).filter(
-        g =>
-          !!g.completed === this.summaryTab &&
-          (!g.audience || !this.game.setup?.net || String(g.audience).toUpperCase() === String(this.game.me).toUpperCase())
-      );
+      goals = this.game.story?.storyGoals || [],
+      me = String(this.game.localFaction || this.game.me || '').toUpperCase(),
+      onTab = g => !!g.completed === this.summaryTab && (!g.audience || !this.game.setup?.net || String(g.audience).toUpperCase() === me),
+      // A popup this window is showing outlives its goal. The campaign takes a reference page's goal back on a
+      // timer of game time (the mod's own close sequence), which in single player only ran once the reader had
+      // closed the paused page; without that pause the page must stay whole until the reader does close it.
+      held = (this.popupRequests || []).filter(g => !goals.includes(g)),
+      records = [...held.filter(onTab), ...goals.filter(onTab)];
     const chapters = await Promise.all(
       records.map(async record => {
         const commands = await chapterScript(record.name, record.chapter),

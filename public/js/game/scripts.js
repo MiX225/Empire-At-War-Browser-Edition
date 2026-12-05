@@ -1689,9 +1689,9 @@ export class ScriptHost {
     vm.global('Find_All_Objects_Of_Type', (a, b) => {
       const p = playerOf(a),
         t = p ? null : typeOf(a),
+        of = playerOf(b),
         cat = p && b ? String(b).toUpperCase().split('|').map(s => s.trim()).filter(Boolean) : null;
       if (!p && !t && typeof a === 'string') {
-        const of = playerOf(b);
         return objects()
           .filter(e => lead(e) && hasProp(e.scriptType || lead(e).type, a) && (!of || this.owner(e) === of))
           .map(e => this.wrap(e));
@@ -1699,7 +1699,7 @@ export class ScriptHost {
       return objects()
         .filter(e =>
           t
-            ? ofType(e, t)
+            ? ofType(e, t) && (!of || this.owner(e) === of)
             : p
               ? this.owner(e) === p && (!cat?.length || (lead(e) && cat.some(c => lead(e).type.categories().has(c))))
               : false

@@ -2620,10 +2620,14 @@ export class GalacticGame {
   storyLocal(plotOwner) {
     if (!this.net && !this.setup.net) return this.me || this.galaxy?.active;
     if (plotOwner && this.isHuman(plotOwner)) return plotOwner;
-    return this.setup.players?.find(p => p.human && this.isHuman(p.faction))?.faction || this.me;
+    return this.setup.players?.find(p => p.human && this.isHuman(p.faction))?.faction || this.localFaction || this.me;
   }
   storyAudience(owner) {
-    return !this.setup.net || String(this.storyLocal(owner) || '').toUpperCase() === String(this.me || '').toUpperCase();
+    // the machine's own side, never the transient command context (execute() swaps this.me to the ordering player)
+    return (
+      !this.setup.net ||
+      String(this.storyLocal(owner) || '').toUpperCase() === String(this.localFaction || this.me || '').toUpperCase()
+    );
   }
   playerName(faction) {
     const ps = (this.setup.players || []).filter(
@@ -2786,15 +2790,10 @@ export class GalacticGame {
     this.scriptPauses = Math.max(0, (this.scriptPauses || 0) + (on ? 1 : -1));
   }
   holdForDialog(request, owner) {
+    // Story popups no longer hold (pause) the multiplayer galaxy and no longer gate reopening on every
+    // reader: reference windows like the government screen open per player and close per player. The
+    // single-player pause lives in the dialog itself (game.paused / pauseGalactic).
     if (!this.setup.net || !request?.id) return;
-    const audience = String(this.storyLocal(owner) || '').toUpperCase();
-    const pids = (this.setup.players || [])
-      .map((p, i) => (p.human && !p.left && String(p.faction).toUpperCase() === audience ? i : -1))
-      .filter(i => i >= 0);
-    if (!pids.length) return;
-    (this.holds ||= new Map()).set(request.id, new Set(pids));
-    if (!pids.includes(this.localPid))
-      this.message(`Waiting for ${pids.map(i => this.setup.players[i].name || 'Player').join(', ')} to read the briefing...`);
   }
   dialogDone(pid, id) {
     const waiting = this.holds?.get(id);

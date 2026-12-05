@@ -170,6 +170,8 @@ const blankInstance = si => ({
   tags: si.tags.slice(),
   history: si.history.slice(),
   values: new Map(),
+  // per-side copies re-tune their plot events after the load (their bound factions are not saved)
+  overrides: new Map(),
   threads: [],
   next: si.next,
   exit: si.exit,
@@ -319,6 +321,9 @@ function writeStory(host, objects) {
     values: s.js(host.values),
     battleClasses: (host.battleClasses || [[], []]).map(set => [...set]),
     aiFlags: [...host.aiFlags].map(([k, set]) => [k, [...set]]),
+    // the other sides' message buses: what each listens for, and what is waiting for a notify slot
+    busSubs: [...(host.busSubs || [])].map(([name, events]) => [name, [...events]]),
+    busWaiting: [...(host.busWaiting || [])].map(([slot, list]) => [slot, list]),
     created: host.created.map(o => ({
       t: o.type.name,
       ow: o.owner,
@@ -350,7 +355,7 @@ function writeStory(host, objects) {
           dialog: e.dialog,
           entries: e.entries,
           battleCount: e.battleCount || 0,
-          ...(e.sideFrom ? { sideFrom: e.sideFrom } : {}),
+          ...(e.sidesFrom?.size ? { sidesFrom: [...e.sidesFrom] } : {}),
           remainingCounts: e.remainingCounts || null,
           timed: host.timedEvents.has(e)
         })
@@ -482,6 +487,8 @@ export async function restoreStory(host, data) {
   host.neutralized = new Map(data.neutralized || []);
   host.battleClasses = (data.battleClasses || [[], []]).map(list => new Set(list));
   host.aiFlags = new Map(data.aiFlags.map(([k, ids]) => [k, new Set(ids)]));
+  host.busSubs = new Map((data.busSubs || []).map(([name, events]) => [name, new Set(events)]));
+  host.busWaiting = new Map(data.busWaiting || []);
   if (data.bountyOn !== undefined) host.bountyOn = data.bountyOn;
   // a line cut off by the save counts as finished once the game goes on
   host.speaking = [];
@@ -494,8 +501,12 @@ export async function restoreStory(host, data) {
       const e = plot.events.get(key(se.name));
       if (!e) continue;
       const st = restored.js(se.state),
-        { timed, ...rest } = st;
+        { timed, sideFrom, sidesFrom, ...rest } = st;
       Object.assign(e, rest);
+      // the worlds still waiting for their own firing of this event (a save of an older build kept one side)
+      if (sidesFrom?.length) e.sidesFrom = new Set(sidesFrom);
+      else if (sideFrom) e.sidesFrom = new Set([sideFrom]);
+      else delete e.sidesFrom;
       if (timed) host.timedEvents.add(e);
       else host.timedEvents.delete(e);
     }

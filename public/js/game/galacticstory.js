@@ -31,7 +31,7 @@ import { startRemoval, clearSiphon } from './galacticcorruption.js';
 import { installPersistence, saveStory, restoreStory } from './galacticstorysave.js';
 import { playScriptMusic, startStrategicMusic } from './galacticmusic.js';
 import { galacticStoryReward } from './storyrewards.js';
-import { aidebug as D, who, group, nameOf } from '../aidebug.js';
+import { aidebug as D, luadebug as L, who, group, nameOf } from '../aidebug.js';
 import { flashSpawned, tutorialFx } from './tutorialrewards.js';
 import { planetCreditValue, planetMaxStarbase, planetMaxGroundSlots } from './planetstats.js';
 import { generatedPlotSave, restoreGeneratedPlot } from './randomstory.js';
@@ -45,7 +45,12 @@ const SIDE_LIVE = new Set([
   'Set_Event_Parameter',
   'Set_Reward_Type',
   'Set_Dialog',
-  'Set_Story_Dialog'
+  'Set_Story_Dialog',
+  // each side's copy builds its own dialog lines and its own objectives, so the host's versions are never
+  // replayed into it by the ledger
+  'Clear_Dialog_Text',
+  'Add_Dialog_Text',
+  'Add_Objective'
 ]);
 
 const key = s =>
@@ -83,6 +88,20 @@ const split = s =>
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
+// The EaW-X message buses (deepcore "crossplot") keep their queues in GlobalValue under these keys, serialized
+// as Lua source: "busid:<bus>:notify|subscribe|..." carrying {name=..., event=..., ...}. A side copy's buses are
+// named "<script>::<side>", the main instance's are the plain script name.
+const BUS = 'busid:',
+  BUS_PUBLISH = 'busid:main:publish',
+  busIdOf = inst => (inst ? `${inst.name || ''}${inst.side ? '::' + key(inst.side) : ''}` : null),
+  busWorld = name => {
+    const at = String(name).lastIndexOf('::');
+    return key(at < 0 ? '' : String(name).slice(at + 2));
+  },
+  eventOf = v => /event_name\s*=\s*"([^"]*)"/.exec(String(v))?.[1],
+  // a subscription message is {name="<bus>", event="<event>"}
+  busName = v => /(?:^|[{,])name\s*=\s*"([^"]*)"/.exec(String(v))?.[1],
+  busEvent = v => /[{,]event\s*=\s*"([^"]*)"/.exec(String(v))?.[1];
 
 const addTypes = (out, u, depth = 0) => {
   const add = type => {
@@ -297,9 +316,14 @@ export class GalacticStoryHost extends StoryPlots {
     this.vm.randomHook = this.randomSideHook ||= () => this.sideRandom();
   }
 
+  // a message-bus hand-off ("busid:*" keys of the mod buses): every world runs its own, none is replayed
+  busCall(name, obj, args) {
+    return obj === this.gv && (name === 'Get' || name === 'Set') && String(args[0]).startsWith(BUS);
+  }
+
   sideCall(name, obj, args, f) {
     const inst = this.current;
-    if (!inst || SIDE_LIVE.has(name)) return f(...args);
+    if (!inst || SIDE_LIVE.has(name) || this.busCall(name, obj, args)) return f(...args);
     if (inst.side) return this.copyCall(inst, name, obj, args, f);
     if (!inst.copies?.length || this.sideContext) return f(...args);
     const sig = this.callSig(name, obj, args);
@@ -338,6 +362,39 @@ export class GalacticStoryHost extends StoryPlots {
     } finally {
       this.sideContext = was;
     }
+  }
+
+  // a side copy's world is told which events its bus `name` listens for (the copy's own subscribe / unsubscribe)
+  busSubscribe(name, event, on) {
+    if (!name || !event) return;
+    const events = (this.busSubs ||= new Map()).get(name) || (this.busSubs.set(name, new Set()), this.busSubs.get(name));
+    if (on) events.add(event);
+    else events.delete(event);
+  }
+
+  // the buses of a side copy's world that asked for this event get the message the world's `writer` published
+  busPublish(world, v, writer) {
+    const event = eventOf(v);
+    if (!event) return;
+    for (const [name, events] of this.busSubs || []) if (busWorld(name) === world && events.has(event)) this.busDeliver(BUS + name + ':notify', v, writer);
+  }
+
+  // one message at a time in a notify slot, as the mod's own queue keeps it: what arrives while the reader has
+  // not taken the previous one waits for the slot
+  busDeliver(slot, v, from) {
+    const queue = this.values.get(slot);
+    if (Array.isArray(queue) && queue.length) {
+      const waiting = this.busWaiting ||= new Map();
+      waiting.set(slot, [...(waiting.get(slot) || []), { v, from }]);
+    } else this.values.set(slot, [{ v, from }]);
+  }
+
+  busFlush(slot) {
+    const waiting = this.busWaiting?.get(slot);
+    if (!waiting?.length || this.values.get(slot)?.length) return;
+    const next = waiting.shift();
+    if (!waiting.length) this.busWaiting.delete(slot);
+    this.values.set(slot, [next]);
   }
 
   sideRandom() {
@@ -394,8 +451,13 @@ export class GalacticStoryHost extends StoryPlots {
   listenerState(name) {
     const want = key(name),
       out = [];
+    // the dialog a side's copy builds differs from the main's: count it in, or the copy's Story_Event would
+    // collide with the main's ledger entry and replay the main's (host's) content
     for (const e of this.eventTypes.get('STORY_AI_NOTIFICATION') || [])
-      if (e.params.some(x => key(x) === want)) out.push(JSON.stringify([e.reward, e.rewards]));
+      if (e.params.some(x => key(x) === want)) {
+        const view = this.eventViewOf(e.plot, e);
+        out.push(JSON.stringify([view.reward, view.rewards, view.dialog, (view.entries || []).map(x => x?.text)]));
+      }
     return out.join(';');
   }
 
@@ -431,6 +493,8 @@ export class GalacticStoryHost extends StoryPlots {
       tags: [],
       history: [],
       values: new Map(),
+      // per-side copies' own tuned plot events (faction params, dialog lines) -- see eventViewOf
+      overrides: new Map(),
       threads: [],
       next: 0,
       exit: false,
@@ -654,15 +718,65 @@ export class GalacticStoryHost extends StoryPlots {
       Frame: () => Math.fround(Math.fround(Math.floor(this.luaTime() * 30 + 1e-6)) * Math.fround(1 / 30)),
       Galactic_Time: () => Math.fround(Math.fround(Math.floor(this.luaTime() * 30 + 1e-6)) * Math.fround(1 / 30))
     });
-    vm.global('GlobalValue', {
+    // The mod message buses (EaW-X crossplot) hand messages over through "busid:*" keys. A script queues its
+    // subscriptions and its publishes into "busid:main:subscribe|publish"; GameScoring's main bus reads a
+    // publish, queues one notification per subscriber into "busid:<subscriber>:notify" and frees the publish
+    // slot; a reader's empty write consumes the head of its own slot. In a net game every human side is a whole
+    // world of script instances (the host's main instance and one copy per other side, whose buses are named
+    // "<script>::<side>"), and all of them share this one store:
+    //  * a write appends to a queue per key. In one plain slot the hand-offs raced: a copy whose earlier
+    //    reading was still in its ledger saw the slot as free and overwrote a message that was not read yet.
+    //  * the host's world is the main bus's business exactly as in single player. A side copy's world keeps
+    //    buses of its own: the engine takes the copy's subscriptions and publishes itself and files a publish
+    //    into the notify slots of that world's subscribers -- "the local player asked for his government
+    //    screen" reaches that player's buses only, never every player's screen. Left to the main bus, one
+    //    human's message was named for every subscriber of every world; sorted out at the reading, a message
+    //    that its reader had to refuse sat at the head of its slot for good and blocked it (a government
+    //    screen that never reopened).
+    //  * these calls are never replayed from the main instance's ledger: each world runs its own bus traffic.
+    //    On the shared slots a writer finds the slot occupied only by its own world's unread message (the
+    //    copies used to slip past the single-slot rule through the ledger; held to it, each queued behind
+    //    the host's hundred subscriptions and subscribed to its own events far too late).
+    const gv = (this.gv = {
       __wrap: true,
       __name: 'GlobalValue',
-      Get: k => this.values.get(String(k)),
+      Get: k => {
+        k = String(k);
+        const v = this.values.get(k);
+        if (!k.startsWith(BUS)) return Array.isArray(v) ? undefined : v;
+        if (!Array.isArray(v) || !v.length) return undefined;
+        // the main bus takes the head of the shared slots (and every reader of a notify slot, which is one
+        // world's own); on a shared slot any other reader has its world's own view
+        const mine = !k.endsWith(':notify') && this.current !== this.scoring ? busIdOf(this.current) : null;
+        return (mine ? v.find(x => busWorld(x.from) === busWorld(mine)) : v[0])?.v;
+      },
       Set: (k, v) => {
-        if (v == null) this.values.delete(String(k));
-        else this.values.set(String(k), v);
+        k = String(k);
+        if (!k.startsWith(BUS)) {
+          if (v == null) this.values.delete(k);
+          else this.values.set(k, v);
+          return;
+        }
+        if (v == null || v === '') {
+          this.values.get(k)?.shift();
+          if (k.endsWith(':notify')) this.busFlush(k); // room in a notify slot: the message waiting for it follows
+          return;
+        }
+        const writer = busIdOf(this.current),
+          world = busWorld(writer);
+        // a side copy's subscriptions and publishes are its own world's: the main bus never sees them
+        if (world) {
+          if (k === BUS_PUBLISH) return this.busPublish(world, v, writer);
+          if (k === 'busid:main:subscribe' || k === 'busid:main:unsubscribe') return this.busSubscribe(busName(v), busEvent(v), k === 'busid:main:subscribe');
+        }
+        // the main bus names only the subscribers it was told of, and a copy's slot is never one of them
+        if (k.endsWith(':notify') && this.current === this.scoring && busWorld(k.slice(BUS.length, -':notify'.length))) return;
+        const queue = this.values.get(k) || [];
+        queue.push({ v, from: writer });
+        this.values.set(k, queue);
       }
     });
+    vm.global('GlobalValue', gv);
     vm.global('GameRandom', {
       __wrap: true,
       __name: 'GameRandom',
@@ -674,7 +788,10 @@ export class GalacticStoryHost extends StoryPlots {
     vm.global('Find_Player', name =>
       this.player(
         key(name) === 'LOCAL'
-          ? this.current?.side || (game.storyLocal ? game.storyLocal(this.current?.plot?.owner) : game.me || game.galaxy.active)
+          ? // the side a click or signal was made for, then the running instance's side, then the story's main side
+            this.sideContext ||
+              this.current?.side ||
+              (game.storyLocal ? game.storyLocal(this.current?.plot?.owner) : game.me || game.galaxy.active)
           : name
       )
     );
@@ -697,10 +814,12 @@ export class GalacticStoryHost extends StoryPlots {
     vm.global('Story_Event', name => this.signal('STORY_AI_NOTIFICATION', name));
     // What a script shows in answer to one player's click (a menu opening, a label, a highlight) is drawn on that
     // player's screen only. Enabling a button stays shared: it decides whether a click is carried out at all.
+    // Outside a click, a side's own UI writes (its government panel, its filters) still reach only that side's
+    // machine: heard() is the same audience gate the story text rewards go through.
     const view =
       f =>
       (...args) =>
-        game.scriptUI?.elsewhere?.() ? undefined : f(...args);
+        game.scriptUI?.elsewhere?.() || !this.heard() ? undefined : f(...args);
     vm.global(
       'GUI_Component_Visibility',
       view((name, on) => game.scriptUI?.visibility(String(name), on !== false && on !== 0))
@@ -805,7 +924,9 @@ export class GalacticStoryHost extends StoryPlots {
     });
     vm.global('Add_Objective', (id, flag) => {
       if (typeof id !== 'string' || typeof flag !== 'boolean') throw new Error('Add_Objective -- expected a text id and a boolean');
-      this.objectives.add(id, flag);
+      // a side's mission list is that side's own view: the list is display-only state (never hashed), so each
+      // machine keeps only the objectives whose side it plays
+      if (this.heard()) this.objectives.add(id, flag);
     });
     vm.global('Resume_Mode_Based_Music', () => {
       startStrategicMusic(game, true);
@@ -820,16 +941,21 @@ export class GalacticStoryHost extends StoryPlots {
         n = key(name?.__type?.name || name);
       return p ? this.planet(p) : this.object(this.objectIndex().byType.get(n)?.[0]);
     });
-    vm.global('Find_All_Objects_Of_Type', (name, category) => {
+    vm.global('Find_All_Objects_Of_Type', (name, filter) => {
       if (name?.__faction)
         return (this.objectIndex().byOwner.get(key(name.__faction)) || [])
-          .filter(o => !category || o.type.categories().has(key(category)))
+          .filter(o => !filter || o.type.categories().has(key(filter)))
           .map(o => this.object(o));
       const n = key(name?.__type?.name || name);
+      const owner = filter?.__faction ? key(filter.__faction) : null;
       return game.galaxy.planets
-        .filter(p => key(p.name) === n)
+        .filter(p => key(p.name) === n && (!owner || key(p.owner) === owner))
         .map(p => this.planet(p))
-        .concat((this.objectIndex().byType.get(n) || []).map(o => this.object(o)));
+        .concat(
+          (this.objectIndex().byType.get(n) || [])
+            .filter(o => !owner || key(o.owner) === owner)
+            .map(o => this.object(o))
+        );
     });
     vm.global('Spawn_Unit', (type, where, owner) => {
       const object = this.spawn(type, where, owner);
@@ -1201,9 +1327,17 @@ export class GalacticStoryHost extends StoryPlots {
           !p.background && !p.destroyed && !p.restricted && (this.game.galaxy.autoReveal !== false || !!p.revealed),
         Change_Owner: owner => {
           if (owner?.__faction) {
+            // a side copy's world hands a planet to a faction of its own side only. A change for another
+            // side's faction is the main instance's decision -- the host's world, as in single player: a copy
+            // deciding it by itself annexed planets the single-player game keeps (a lagging world finishing an
+            // integration the main world had already completed).
+            if (this.current?.side && key(this.current.side) !== key(owner.__faction)) {
+              this.note(owner.__faction, nameOf(p) + ' NOT given to ' + owner.__faction + ' -- world ' + key(this.current.side) + ' does not decide that');
+              return;
+            }
             const old = planetFactionChange(this.game, p, owner.__faction);
             this.planetCaptured(p, old);
-            if (D.on) this.dbg('changes', owner.__faction, nameOf(p) + ' given to ' + owner.__faction + (old ? ' (was ' + old + ')' : ''));
+            this.note(owner.__faction, nameOf(p) + ' given to ' + owner.__faction + (old ? ' (was ' + old + ')' : '') + ' by Change_Owner');
           }
         },
         Attach_Particle_Effect: (type, bone) => {
@@ -2014,7 +2148,47 @@ export class GalacticStoryHost extends StoryPlots {
     this.objectCache = null;
     this.reasonCache.clear();
   }
+  // A change a story reward or a running script made to the galaxy, for the changes list: the aidebug panel
+  // carries it in single player; in a net game that panel stays off, so the luadebug panel (allowed in
+  // multiplayer) logs the same line too, under the script that made the change -- its world shows in the
+  // column: a side copy runs as [SIDE]name.
+  note(faction, text) {
+    if (D.on) this.dbg('changes', faction, text);
+    if (L.on)
+      L.log(
+        'message',
+        'G',
+        this.game.galaxy ? this.game.galaxy.time : this.time,
+        this.current ? (this.current.side ? `[${key(this.current.side)}]` : '') + this.current.name : 'the game',
+        text,
+        'story'
+      );
+  }
+  // The story goals a REMOVE_STORY_GOAL / STORY_GOAL_COMPLETED reward means: the first one with that tag. In a
+  // net game every story world keeps its own goals (keyed by the player they are shown to) and an event fires
+  // either for one side's copy or for every world: the reward then names the first goal of that side, or of each
+  // world -- never another player's goal that happens to come first in the list.
+  taggedGoals(tag) {
+    if (!this.game.setup?.net) {
+      const first = this.storyGoals.find(g => g.tag === tag);
+      return first ? [first] : [];
+    }
+    const side = key(this.sideContext || ''),
+      worlds = new Set(),
+      out = [];
+    for (const g of this.storyGoals) {
+      if (g.tag !== tag) continue;
+      const world = key(g.audience);
+      if (side ? world !== side : worlds.has(world)) continue;
+      worlds.add(world);
+      out.push(g);
+    }
+    return out;
+  }
   reward(e) {
+    // a firing side copy sees its own tuned event (its faction in TRIGGER_AI params, its dialog), the main
+    // instance the shared one
+    e = this.eventViewOf?.(e.plot, e) ?? e;
     if (this.commonReward(e)) return;
     const game = this.game,
       p = e.rewards;
@@ -2124,6 +2298,16 @@ export class GalacticStoryHost extends StoryPlots {
           flags.add(key(p[0]) + '|' + key(target?.name));
           this.aiFlags.set(id, flags);
         }
+        break;
+      }
+      case 'REMOVE_STORY_GOAL': {
+        for (const goal of this.taggedGoals?.(p[0]) || []) this.storyGoals.splice(this.storyGoals.indexOf(goal), 1);
+        this.game.storyDialog?.refreshSummary();
+        break;
+      }
+      case 'STORY_GOAL_COMPLETED': {
+        for (const goal of this.taggedGoals?.(p[0]) || []) goal.completed = true;
+        this.game.storyDialog?.refreshSummary();
         break;
       }
       case 'SET_TECH_LEVEL': {
@@ -2356,6 +2540,9 @@ export class GalacticStoryHost extends StoryPlots {
       Script: {
         __wrap: true,
         __name: inst.name,
+        // a side copy's own Lua identity: mod frameworks that key state by tostring(Script) (EaW-X crossplot
+        // buses subscribe and queue by that name) then never collide with the main instance's slots
+        __tostring: () => (inst.side ? `${inst.name}::${key(inst.side)}` : inst.name),
         Get_Name: () => inst.name,
         Debug_Should_Issue_Event_Alert: () => false,
         __missing: this.absent('Script')

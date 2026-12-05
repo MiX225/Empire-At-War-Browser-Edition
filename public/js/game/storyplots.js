@@ -204,6 +204,13 @@ export class StoryPlots {
     event.completed = false;
     event.active = !event.prereqs.length;
     event.elapsedFrom = null;
+    delete event.sidesFrom; // the worlds still waiting for it start over with its prerequisites
+    // a side copy's own completion mark for this event (see doneView) clears with the shared one
+    const okey = key((event.plot || {}).name || '') + '|' + key(event.name);
+    for (const inst of this.instances || []) {
+      const o = inst.overrides?.get(okey);
+      if (o) o.done = false;
+    }
     resetCombatEvent(event);
     if (TIMED.has(event.type)) this.timedEvents.add(event);
   }
@@ -275,58 +282,175 @@ export class StoryPlots {
       __missing: this.absent('StoryPlot')
     };
   }
+  // Which table a write goes to is decided at the call, not when the wrapper is made: a side copy often gets
+  // this very wrapper back from the main instance's ledger (Get_Event is replayed), so the instance that is
+  // RUNNING decides -- a copy writes into its own overlay, the main instance into the shared event.
   eventWrapperOf(plot, e) {
-    {
-      return {
-        __wrap: true,
-        __name: e.name,
-        __eventRef: e,
-        Is_Valid: () => true,
-        Set_Reward_Parameter: (i, v) => {
-          e.rewards[+i] = parameterText(v);
-        },
-        Set_Event_Parameter: (i, v) => {
-          // a planet handed over by its Lua object (AotR's Zhar and Zaarin stories set their planets this way)
-          e.params[+i] = parameterText(v);
-          if ((e.type === 'STORY_DESTROY' && +i === 2) || (['STORY_DEFEAT_HERO', 'STORY_CONQUER'].includes(e.type) && +i === 1))
-            e.remainingCounts = null;
-        },
-        Set_Reward_Type: v => {
-          e.reward = key(v);
-        },
-        Set_Dialog: v => {
-          e.dialog = String(v);
-        },
-        Set_Story_Dialog: v => {
-          e.dialog = String(v);
-        },
-        Add_Dialog_Text: (text, ...params) => e.entries.push({ text: String(text ?? ''), params }),
-        Clear_Dialog_Text: () => {
-          e.entries.length = 0;
-        },
-        __missing: this.absent('StoryEvent')
-      };
+    const overlay = inst => {
+      const okey = key(plot.name) + '|' + key(e.name);
+      let o = inst.overrides.get(okey);
+      if (!o) {
+        o = { rewards: e.rewards.slice(), params: e.params.slice(), dialog: e.dialog, entries: [], reward: e.reward, done: false };
+        inst.overrides.set(okey, o);
+      }
+      return o;
+    };
+    const target = () => {
+      const inst = this.current;
+      return inst?.side ? overlay(inst) : e;
+    };
+    return {
+      __wrap: true,
+      __name: e.name,
+      __eventRef: e,
+      Is_Valid: () => true,
+      Set_Reward_Parameter: (i, v) => {
+        target().rewards[+i] = parameterText(v);
+      },
+      Set_Event_Parameter: (i, v) => {
+        // a planet handed over by its Lua object (AotR's Zhar and Zaarin stories set their planets this way)
+        target().params[+i] = parameterText(v);
+        if ((e.type === 'STORY_DESTROY' && +i === 2) || (['STORY_DEFEAT_HERO', 'STORY_CONQUER'].includes(e.type) && +i === 1))
+          e.remainingCounts = null;
+      },
+      Set_Reward_Type: v => {
+        target().reward = key(v);
+      },
+      Set_Dialog: v => {
+        target().dialog = String(v);
+      },
+      Set_Story_Dialog: v => {
+        target().dialog = String(v);
+      },
+      Add_Dialog_Text: (text, ...params) => target().entries.push({ text: String(text ?? ''), params }),
+      Clear_Dialog_Text: () => {
+        target().entries.length = 0;
+      },
+      __missing: this.absent('StoryEvent')
+    };
+  }
+  // A side copy's own tuned version of a plot event: each copy binds its own faction into TRIGGER_AI params
+  // and builds its own dialog lines, without overwriting what the main instance (the host's side) set.
+  eventViewOf(plot, e) {
+    // a click's target side wins, then whichever side copy is running its own service loop, else the shared
+    // event the main instance (the host's side) drives
+    const okey = key(plot?.name || '') + '|' + key(e.name),
+      byClick = this.sideContext && plot?.instance?.copies?.find(c => key(c.side) === key(this.sideContext)),
+      inst = byClick || (this.current?.side ? this.current : null),
+      o = inst?.overrides?.get(okey);
+    return o ? { ...e, rewards: o.rewards, params: o.params, dialog: o.dialog, entries: o.entries, reward: o.reward } : e;
+  }
+  // A NON-PERPETUAL event completes once per FIRING WORLD. The shared `completed` flag is the main instance's:
+  // once its fire sets it, a side copy firing the same event (its own Government_Display, its own mission
+  // pop-up) would be rejected -- the other player's screen would never show its dialog. A copy tracks its own
+  // `done` mark in its overlay; the main instance keeps using the shared flag. The world a firing is for is the
+  // side its context names (a click's target, the timed event of that side's chain), else the running copy.
+  doneView(plot, e) {
+    const okey = key(plot?.name || '') + '|' + key(e.name),
+      side = this.sideContext || this.current?.side,
+      inst = (side && plot?.instance?.copies?.find(c => key(c.side) === key(side))) || (this.current?.side ? this.current : null);
+    if (!inst) return { get: () => e.completed, set: () => (e.completed = true) };
+    let o = inst.overrides.get(okey);
+    if (!o) {
+      o = { rewards: e.rewards.slice(), params: e.params.slice(), dialog: e.dialog, entries: [], reward: e.reward, done: false };
+      inst.overrides.set(okey, o);
     }
+    return { get: () => !!o.done, set: () => (o.done = true) };
+  }
+  // whether the event already ran for the world of the current firing
+  doneFor(e) {
+    return e.perpetual ? !!e.completed : this.doneView(e.plot, e).get();
+  }
+  eventWrapperOf(plot, e) {
+    // Which table a write goes to is decided at the call, not when the wrapper is made: a side copy often gets
+    // this very wrapper back from the main instance's ledger (Get_Event is replayed), so the instance that is
+    // RUNNING decides -- a copy writes into its own overlay, the main instance into the shared event.
+    const overlay = inst => {
+      const okey = key(plot.name) + '|' + key(e.name);
+      let o = inst.overrides.get(okey);
+      if (!o) {
+        o = { rewards: e.rewards.slice(), params: e.params.slice(), dialog: e.dialog, entries: [], reward: e.reward, done: false };
+        inst.overrides.set(okey, o);
+      }
+      return o;
+    };
+    const target = () => {
+      const inst = this.current;
+      return inst?.side ? overlay(inst) : e;
+    };
+    return {
+      __wrap: true,
+      __name: e.name,
+      __eventRef: e,
+      Is_Valid: () => true,
+      Set_Reward_Parameter: (i, v) => {
+        target().rewards[+i] = v?.__planet
+          ? v.__planet.type.name
+          : v?.__type
+            ? v.__type.name
+            : v?.__object
+              ? v.__object.type.name
+              : String(v ?? '');
+      },
+      Set_Event_Parameter: (i, v) => {
+        target().params[+i] = v?.__type ? v.__type.name : v?.__object ? v.__object.type.name : String(v ?? '');
+        if ((e.type === 'STORY_DESTROY' && +i === 2) || (['STORY_DEFEAT_HERO', 'STORY_CONQUER'].includes(e.type) && +i === 1))
+          e.remainingCounts = null;
+      },
+      Set_Reward_Type: v => {
+        target().reward = key(v);
+      },
+      Set_Dialog: v => {
+        target().dialog = String(v);
+      },
+      Set_Story_Dialog: v => {
+        target().dialog = String(v);
+      },
+      Add_Dialog_Text: (text, ...params) => target().entries.push({ text: String(text ?? ''), params }),
+      Clear_Dialog_Text: () => {
+        target().entries.length = 0;
+      },
+      __missing: this.absent('StoryEvent')
+    };
   }
 
+  // Whether an event's prerequisites are met for the world of the current firing. Completion is per firing
+  // world (doneView), so while one side's chain is being fired a prerequisite counts as met by the shared flag
+  // or by that side's own mark: a timed event behind a side copy's story event must start without waiting for
+  // the main instance to fire the same story event.
   prerequisites(e) {
-    return !e.prereqs.length || e.prereqs.some(names => names.every(n => e.plot.events.get(key(n))?.completed));
+    if (!e.prereqs.length) return true;
+    const plot = e.plot,
+      copy = this.sideContext && plot?.instance?.copies?.find(c => key(c.side) === key(this.sideContext));
+    return e.prereqs.some(names =>
+      names.every(n => {
+        const p = plot.events.get(key(n));
+        return !!p && (p.completed || !!copy?.overrides?.get(key(plot.name) + '|' + key(p.name))?.done);
+      })
+    );
   }
-  fire(e, force = false, subject = null) {
-    if (e.disabled || (!force && (e.completed || !(e.active ?? this.prerequisites(e))))) return false;
+  fire(e, force = false, subject = null, queued = false) {
+    // perpetual events reset right after their fire, so the shared flag serves every side; a NON-perpetual
+    // event completes once per firing world (each side's Government_Display fires for its own screen). A firing
+    // made for one side also needs that side's prerequisites, not only the shared "activated" mark.
+    const done = e.perpetual ? { get: () => e.completed, set: () => (e.completed = true) } : this.doneView(e.plot, e);
+    if (e.disabled || (!force && (done.get() || !(e.active ?? this.prerequisites(e)) || (this.sideContext && !this.prerequisites(e))))) return false;
     if (e.singleOnly && (this.game?.setup?.net || this.game?.net)) return false;
     if (!force && e.plot?.active === false) return false;
-    if (e.sideFrom) {
-      const from = e.sideFrom,
-        was = this.sideContext;
-      e.sideFrom = null;
-      if (!was) {
-        this.sideContext = from;
-        try {
-          return this.fire(e, force, subject);
-        } finally {
-          this.sideContext = was;
-        }
+    // A polled event fires once for every world whose parent event fired while it was waiting, one world at a
+    // time: the queue names the side (nothing for the main instance's shared run) and `queued` tells the firing
+    // that more worlds follow.
+    if (!queued && e.sidesFrom?.size && !this.sideContext) {
+      const [side] = e.sidesFrom;
+      e.sidesFrom.delete(side);
+      const more = e.sidesFrom.size > 0;
+      if (!more) delete e.sidesFrom;
+      const was = this.sideContext;
+      this.sideContext = side || null;
+      try {
+        return this.fire(e, force, subject, more);
+      } finally {
+        this.sideContext = was;
       }
     }
     const main = e.plot?.instance;
@@ -339,9 +463,10 @@ export class StoryPlots {
         for (const c of main.copies || []) if (c.state !== 'over') this.invokeStoryCallback(c, e.name);
       }
     }
-    e.completed = true;
-    if (e.type === 'STORY_ELAPSED') e.elapsedFrom = this.time;
-    if (!e.perpetual) this.timedEvents.delete(e);
+    done.set(); // the firing world's own completion (the shared flag for the main instance)
+    // with worlds still queued the timer stays due, so the next one fires at the next poll
+    if (e.type === 'STORY_ELAPSED' && !queued) e.elapsedFrom = this.time;
+    if (!e.perpetual && !queued) this.timedEvents.delete(e);
     const firing = this.firingPlot,
       was = this.firingSubject;
     this.firingPlot = e.plot;
@@ -352,13 +477,14 @@ export class StoryPlots {
       this.firingPlot = firing;
       this.firingSubject = was;
     }
-    if (e.dialog) {
+    const view = this.eventViewOf(e.plot, e);
+    if (view.dialog) {
       const request = {
         id: ++this.storyGoalId,
-        name: e.dialog,
+        name: view.dialog,
         chapter: e.chapter,
-        tag: e.tag || `${e.dialog}_${e.chapter}`,
-        entries: e.entries.slice(),
+        tag: e.tag || `${view.dialog}_${e.chapter}`,
+        entries: view.entries.slice(),
         popup: e.popup,
         eventName: e.name,
         completed: false,
@@ -366,16 +492,28 @@ export class StoryPlots {
         removeAfterRead: !e.tag,
         sfx: e.dialogSFX !== false
       };
-      this.openDialog(request, this.sideContext || e.plot?.owner);
+      // the side whose copy built this dialog (a click's target side, or whichever copy is running its own
+      // service loop) is the audience -- not just the plot's owner
+      this.openDialog(request, this.sideContext || this.current?.side || e.plot?.owner);
       if (this.recording && !this.sideContext) (this.recording.dialogs ||= []).push(request);
     }
-    for (const dependent of e.dependents || [])
-      if (!dependent.active && !dependent.completed && this.prerequisites(dependent)) {
-        dependent.active = true;
-        dependent.sideFrom = this.sideContext || null;
-        if (dependent.type === 'STORY_ELAPSED' && dependent.elapsedFrom === null) dependent.elapsedFrom = this.time;
-        if (dependent.type === 'STORY_TRIGGER') this.fire(dependent);
+    // The events behind this one start for the world this firing is for. A polled event that already ran for
+    // another world (a non-perpetual event leaves the poll once it fired) goes back in for this one.
+    for (const dependent of e.dependents || []) {
+      if (this.doneFor(dependent) || !this.prerequisites(dependent)) continue;
+      if (TIMED.has(dependent.type)) {
+        if (!this.timedEvents.has(dependent)) {
+          this.timedEvents.add(dependent);
+          if (dependent.type === 'STORY_ELAPSED') dependent.elapsedFrom = this.time;
+        }
+        (dependent.sidesFrom ||= new Set()).add(this.sideContext || '');
       }
+      if (!dependent.active) {
+        dependent.active = true;
+        if (dependent.type === 'STORY_ELAPSED' && dependent.elapsedFrom === null) dependent.elapsedFrom = this.time;
+      }
+      if (dependent.type === 'STORY_TRIGGER') this.fire(dependent);
+    }
     if (e.perpetual) {
       e.completed = false;
       e.active = e.type !== 'STORY_TRIGGER' || !e.prereqs.length;
@@ -673,7 +811,8 @@ export class StoryPlots {
   }
   pollEvent(e, flagsOnly) {
     {
-      if (e.disabled || e.completed || !e.active || e.plot?.active === false || e.plot?.instance?.state === 'new') return;
+      // completed for the shared run, but polled again for a world still waiting for its own firing
+      if (e.disabled || (e.completed && !e.sidesFrom?.size) || !e.active || e.plot?.active === false || e.plot?.instance?.state === 'new') return;
       if (e.type === 'STORY_ELAPSED') {
         if (flagsOnly) return;
         if (e.elapsedFrom === null) e.elapsedFrom = this.time;

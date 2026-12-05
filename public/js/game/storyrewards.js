@@ -79,12 +79,15 @@ export function galacticStoryReward(host, e) {
       const planets = planetsOfType(p[0]);
       if (planets.length) {
         for (const q of planets) {
+          const was = q.owner;
           if (q.owner && q.owner !== faction) obliterate(game, q, q.owner);
           const old = changeController(q, faction, g);
           if (old !== q.owner) {
             game.ai?.invalidate?.();
             host.planetCaptured?.(q, old);
           }
+          // for the Lua log's list of changes: which event handed which planet to whom
+          host.note?.(faction, `${q.type?.name || q.name} given to ${faction} by event ${e.name}${was ? ' (was ' + was + ')' : ''}`);
         }
         return true;
       }

@@ -262,9 +262,14 @@ class AIDebug {
   constructor(cfg) {
     this.cfg = cfg;
     this.kinds = cfg.kinds;
+    // cfg.allowMp keeps the log alive in multiplayer games: the tracing is passive (it records engine calls
+    // after they ran), so it cannot change what the peers simulate. Used by the Lua script log.
+    this.allowMp = !!cfg.allowMp;
+    const mpBlocked = () => multiplayer() && !this.allowMp;
     const s = load(cfg.store);
     this.want = session.get(cfg.store + '.on') || cfg.url.test(globalThis.location ? location.search : '');
-    this.on = this.want && !multiplayer();
+    this.on = this.want && !mpBlocked();
+    this.mpBlocked = mpBlocked;
     this.show = {};
     for (const [k, , d] of this.kinds) this.show[k] = s.show && k in s.show ? !!s.show[k] : d;
     this.sources = {};
@@ -327,7 +332,7 @@ class AIDebug {
   }
 
   start() {
-    if (multiplayer()) return false;
+    if (this.mpBlocked()) return false;
     this.want = true;
     this.persist();
     this.sync();
@@ -341,7 +346,7 @@ class AIDebug {
   }
 
   sync() {
-    const mp = multiplayer(),
+    const mp = this.mpBlocked(),
       on = this.want && !mp;
     if (this.on !== on) {
       this.on = on;
@@ -401,7 +406,7 @@ class AIDebug {
   }
 
   show_(on = true) {
-    if (on && multiplayer()) return;
+    if (on && this.mpBlocked()) return;
     if (on && !this.panel) this.build();
     if (!this.panel) return;
     this.panel.root.style.display = on ? 'flex' : 'none';
@@ -709,6 +714,7 @@ export const luadebug = new AIDebug({
   url: /[?&]luadebug\b/,
   title: 'Lua scripts',
   cmd: 'luadebug',
+  allowMp: true,
   kinds: LUA_KINDS,
   only: ['query', 'library'],
   who: 'script',
@@ -770,11 +776,14 @@ function luaVal(v, depth = 0) {
 
 function luaWho(vm) {
   const h = vm.traceHost ? vm.traceHost() : null,
-    i = h && h.inst;
+    i = h && h.inst,
+    name = i ? String(i.name || i.key || '?') : 'the game';
   return {
     mode: h ? h.mode : '?',
     t: h ? h.t : NaN,
-    name: i ? String(i.name || i.key || '?') : 'the game',
+    // in a net game the script of another player's side runs as a copy of its own: the column is too narrow
+    // for a suffix, so the side leads the name
+    name: i?.side ? `[${String(i.side).toUpperCase()}]${name}` : name,
     src: !i ? '' : i.plan ? 'plan' : i.fs || i.freeStore ? 'freestore' : 'story'
   };
 }
@@ -1541,13 +1550,9 @@ addCommand(
 addCommand(
   'luadebug',
   '[on|off|show|hide]',
-  'Lua scripts: start or stop recording what the scripts do (calls into the game with their arguments and results, events, scripts started and ended, debug messages, errors), and show or hide its panel. Alone: shows the state. Not in multiplayer',
+  'Lua scripts: start or stop recording what the scripts do (calls into the game with their arguments and results, events, scripts started and ended, debug messages, errors), and show or hide its panel. Alone: shows the state. Works in multiplayer too, but the log is heavy: keep the lines small and turn it off when done',
   (a, print) => {
     const v = (a[0] || '').toLowerCase();
-    if (multiplayer()) {
-      print('the Lua log is not available in a multiplayer game');
-      return;
-    }
     if (v === 'on') luadebug.start();
     else if (v === 'off') luadebug.stop();
     else if (v === 'show') luadebug.show_(true);

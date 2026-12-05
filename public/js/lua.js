@@ -215,8 +215,9 @@ export class LuaVM {
       return this.ret(this.callHook ? this.callHook(u.__name || '', u, args, u.__call) : u.__call(...args), L2);
     });
     set('__tostring', L2 => {
-      const u = lua.lua_touserdata(L2, 1);
-      this.push(u && u.__name ? String(u.__name) : 'userdata', L2);
+      const u = lua.lua_touserdata(L2, 1),
+        text = u?.__tostring ? String(u.__tostring()) : u && u.__name ? String(u.__name) : 'userdata';
+      this.push(text, L2);
       return 1;
     });
     lua.lua_setmetatable(L, -2);
